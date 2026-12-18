@@ -1,4 +1,10 @@
-//! Clipboard monitoring using wlr-data-control protocol.
+//! Clipboard monitoring using the ext-data-control-v1 protocol.
+//!
+//! Ported from zwlr_data_control_manager_v1 (wlroots) to the
+//! standardised ext_data_control_manager_v1 (wayland-protocols
+//! staging), which is the variant Mir / MiracleWM advertises.
+//! The two protocols have the same device/offer event model, so the
+//! port is confined to the protocol bindings in this file.
 
 use super::ClipboardEvent;
 use anyhow::{anyhow, Result};
@@ -8,10 +14,10 @@ use tokio::sync::mpsc;
 use wayland_client::protocol::wl_registry;
 use wayland_client::protocol::wl_seat::WlSeat;
 use wayland_client::{event_created_child, Connection, Dispatch, EventQueue, QueueHandle};
-use wayland_protocols_wlr::data_control::v1::client::{
-    zwlr_data_control_device_v1::{self, ZwlrDataControlDeviceV1},
-    zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
-    zwlr_data_control_offer_v1::{self, ZwlrDataControlOfferV1},
+use wayland_protocols::ext::data_control::v1::client::{
+    ext_data_control_device_v1::{self, ExtDataControlDeviceV1},
+    ext_data_control_manager_v1::ExtDataControlManagerV1,
+    ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
 };
 
 /// Monitor the clipboard for changes.
@@ -31,7 +37,7 @@ pub fn monitor(tx: mpsc::Sender<ClipboardEvent>) -> Result<()> {
 
     if state.data_control_manager.is_none() {
         return Err(anyhow!(
-            "Compositor does not support wlr-data-control protocol"
+            "Compositor does not support ext-data-control protocol"
         ));
     }
 
@@ -51,9 +57,9 @@ pub fn monitor(tx: mpsc::Sender<ClipboardEvent>) -> Result<()> {
 
 struct ClipboardState {
     tx: mpsc::Sender<ClipboardEvent>,
-    data_control_manager: Option<ZwlrDataControlManagerV1>,
+    data_control_manager: Option<ExtDataControlManagerV1>,
     seat: Option<WlSeat>,
-    current_offer: Option<ZwlrDataControlOfferV1>,
+    current_offer: Option<ExtDataControlOfferV1>,
     offered_mime_types: Vec<String>,
 }
 
@@ -143,9 +149,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for ClipboardState {
         } = event
         {
             match interface.as_str() {
-                "zwlr_data_control_manager_v1" => {
+                "ext_data_control_manager_v1" => {
                     let manager =
-                        registry.bind::<ZwlrDataControlManagerV1, _, _>(name, version, qh, ());
+                        registry.bind::<ExtDataControlManagerV1, _, _>(name, version.min(1), qh, ());
                     state.data_control_manager = Some(manager);
                 }
                 "wl_seat" => {
@@ -171,11 +177,11 @@ impl Dispatch<WlSeat, ()> for ClipboardState {
     }
 }
 
-impl Dispatch<ZwlrDataControlManagerV1, ()> for ClipboardState {
+impl Dispatch<ExtDataControlManagerV1, ()> for ClipboardState {
     fn event(
         _state: &mut Self,
-        _proxy: &ZwlrDataControlManagerV1,
-        _event: <ZwlrDataControlManagerV1 as wayland_client::Proxy>::Event,
+        _proxy: &ExtDataControlManagerV1,
+        _event: <ExtDataControlManagerV1 as wayland_client::Proxy>::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
@@ -184,32 +190,32 @@ impl Dispatch<ZwlrDataControlManagerV1, ()> for ClipboardState {
     }
 }
 
-impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardState {
+impl Dispatch<ExtDataControlDeviceV1, ()> for ClipboardState {
     fn event(
         state: &mut Self,
-        _proxy: &ZwlrDataControlDeviceV1,
-        event: zwlr_data_control_device_v1::Event,
+        _proxy: &ExtDataControlDeviceV1,
+        event: ext_data_control_device_v1::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_data_control_device_v1::Event::DataOffer { id } => {
+            ext_data_control_device_v1::Event::DataOffer { id } => {
                 // New offer, start collecting MIME types
                 state.current_offer = Some(id);
                 state.offered_mime_types.clear();
             }
-            zwlr_data_control_device_v1::Event::Selection { id } => {
+            ext_data_control_device_v1::Event::Selection { id } => {
                 if id.is_some() {
                     // Selection changed, receive the data
                     state.receive_clipboard();
                 }
             }
-            zwlr_data_control_device_v1::Event::Finished => {
+            ext_data_control_device_v1::Event::Finished => {
                 // Device is no longer valid
                 tracing::warn!("Data control device finished");
             }
-            zwlr_data_control_device_v1::Event::PrimarySelection { .. } => {
+            ext_data_control_device_v1::Event::PrimarySelection { .. } => {
                 // We're not monitoring primary selection
             }
             _ => {}
@@ -217,21 +223,21 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for ClipboardState {
     }
 
     // Tell wayland-client how to create child objects for DataOffer events
-    event_created_child!(ClipboardState, ZwlrDataControlDeviceV1, [
-        zwlr_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ZwlrDataControlOfferV1, ()),
+    event_created_child!(ClipboardState, ExtDataControlDeviceV1, [
+        ext_data_control_device_v1::EVT_DATA_OFFER_OPCODE => (ExtDataControlOfferV1, ()),
     ]);
 }
 
-impl Dispatch<ZwlrDataControlOfferV1, ()> for ClipboardState {
+impl Dispatch<ExtDataControlOfferV1, ()> for ClipboardState {
     fn event(
         state: &mut Self,
-        _proxy: &ZwlrDataControlOfferV1,
-        event: zwlr_data_control_offer_v1::Event,
+        _proxy: &ExtDataControlOfferV1,
+        event: ext_data_control_offer_v1::Event,
         _data: &(),
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
-        if let zwlr_data_control_offer_v1::Event::Offer { mime_type } = event {
+        if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
             state.offered_mime_types.push(mime_type);
         }
     }
