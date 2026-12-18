@@ -40,7 +40,7 @@ dirs.workspace = true
 
 # Wayland
 wayland-client.workspace = true
-wayland-protocols-wlr.workspace = true
+wayland-protocols.workspace = true
 
 # Unix utilities (pipe creation)
 nix = { version = "0.29", features = ["fs"] }
