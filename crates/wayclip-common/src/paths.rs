@@ -1,6 +1,43 @@
 //! XDG path utilities for wayclip.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Set the process umask to 0o077 so files created from now on
+/// (including SQLite -wal/-shm sidecars) are not world-readable.
+/// Call as early as possible in main().
+pub fn set_restrictive_umask() {
+    unsafe {
+        libc::umask(0o077);
+    }
+}
+
+/// Create `path` as a directory with mode 0700, and tighten the mode
+/// of a pre-existing directory to 0700 as well.
+pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    if path.is_dir() {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    // DirBuilder mode is masked by umask; enforce it explicitly.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+/// Set mode 0600 on `path` if it exists; missing files are ignored.
+pub fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    match std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
 
 /// Get the socket path for IPC communication.
 ///

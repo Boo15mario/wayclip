@@ -14,6 +14,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Restrictive umask first, so the history directory, the SQLite
+    // database and its -wal/-shm sidecars, and the IPC socket are
+    // never created world-readable.
+    wayclip_common::set_restrictive_umask();
+
     // Initialize logging
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env().add_directive("wayclip=info".parse()?))
@@ -21,20 +26,30 @@ async fn main() -> Result<()> {
 
     info!("Starting wayclip daemon v{}", VERSION);
 
-    // Ensure directories exist
+    // Ensure directories exist, with private (0700) permissions;
+    // pre-existing directories are tightened too.
     let socket_dir = wayclip_common::socket_dir();
-    std::fs::create_dir_all(&socket_dir)?;
+    wayclip_common::ensure_private_dir(&socket_dir)?;
 
     let db_dir = wayclip_common::database_dir();
-    std::fs::create_dir_all(&db_dir)?;
+    wayclip_common::ensure_private_dir(&db_dir)?;
 
-    // Load configuration
+    // Load configuration (metadata only in logs — never contents)
     let config = config::Config::load()?;
-    info!("Loaded configuration: {:?}", config);
+    info!(
+        "Loaded configuration: max_entries={}, max_entry_size={}, max_age_days={}, {} ignored MIME patterns",
+        config.daemon.max_entries,
+        config.daemon.max_entry_size,
+        config.daemon.max_age_days,
+        config.clipboard.ignore_mime_patterns.len()
+    );
 
     // Initialize database
     let db = database::Database::open()?;
     db.migrate()?;
+    db.tighten_file_permissions();
+    // Enforce configured retention age at startup.
+    db.prune_older_than(config.daemon.max_age_days)?;
     info!("Database initialized");
 
     // Create event channels
@@ -44,8 +59,10 @@ async fn main() -> Result<()> {
     // Start clipboard monitor in dedicated thread
     let clipboard_handle = {
         let tx = clipboard_tx;
+        let ignore_mime_patterns = config.clipboard.ignore_mime_patterns.clone();
+        let max_entry_size = config.daemon.max_entry_size;
         std::thread::spawn(move || {
-            if let Err(e) = clipboard::monitor(tx) {
+            if let Err(e) = clipboard::monitor(tx, ignore_mime_patterns, max_entry_size) {
                 tracing::error!("Clipboard monitor error: {}", e);
             }
         })
@@ -123,12 +140,19 @@ async fn handle_clipboard_event(
     let content_type = wayclip_common::ContentType::from_mime(&mime_type);
     let preview = generate_preview(&content, &mime_type, content_type);
 
-    // Store entry
-    db.insert_entry(&hash, content_type, &mime_type, &preview, &content)?;
-    tracing::info!("Stored new entry: {} ({} bytes)", preview, content.len());
+    // Store entry. Log metadata only (id, MIME type, size) — never
+    // clipboard contents or previews, at any log level.
+    let entry_id = db.insert_entry(&hash, content_type, &mime_type, &preview, &content)?;
+    tracing::info!(
+        "Stored new entry: id={} mime_type={} ({} bytes)",
+        entry_id,
+        mime_type,
+        content.len()
+    );
 
-    // Run cleanup
+    // Run cleanup: entry-count limit and configured retention age.
     db.cleanup(config.daemon.max_entries)?;
+    db.prune_older_than(config.daemon.max_age_days)?;
 
     Ok(())
 }

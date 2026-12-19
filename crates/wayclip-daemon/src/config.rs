@@ -53,10 +53,17 @@ impl Default for DaemonConfig {
 /// Clipboard-specific configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClipboardConfig {
-    /// MIME type patterns to ignore (regex).
-    #[serde(default)]
+    /// MIME type patterns to ignore. A pattern matches an offered MIME
+    /// type when it appears as a substring of it (case-insensitive),
+    /// so the default `x-kde-passwordManagerHint` excludes any offer
+    /// carrying that hint. The check runs against the entire offer
+    /// before any content is read.
+    #[serde(default = "default_ignore_mime_patterns")]
     pub ignore_mime_patterns: Vec<String>,
-    /// Application patterns to ignore (regex).
+    /// Application patterns to ignore. Note: the ext-data-control
+    /// protocol does not tell the daemon which application owns a
+    /// selection, so these patterns currently have no source-app
+    /// value to match against and are accepted for compatibility.
     #[serde(default)]
     pub ignore_app_patterns: Vec<String>,
 }
@@ -64,13 +71,17 @@ pub struct ClipboardConfig {
 impl Default for ClipboardConfig {
     fn default() -> Self {
         Self {
-            ignore_mime_patterns: vec![
-                // Common password manager hints
-                "x-kde-passwordManagerHint".to_string(),
-            ],
+            ignore_mime_patterns: default_ignore_mime_patterns(),
             ignore_app_patterns: vec![],
         }
     }
+}
+
+fn default_ignore_mime_patterns() -> Vec<String> {
+    vec![
+        // Common password manager hints
+        "x-kde-passwordManagerHint".to_string(),
+    ]
 }
 
 fn default_max_entries() -> u32 {
@@ -100,19 +111,71 @@ impl Config {
     /// Load configuration from a specific path.
     pub fn load_from(path: &PathBuf) -> Result<Self> {
         let content = std::fs::read_to_string(path)?;
-        let config: Config = toml::from_str(&content).map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
+        Self::parse(&content)
+    }
+
+    /// Parse configuration from a TOML string (real `toml` crate).
+    pub fn parse(content: &str) -> Result<Self> {
+        let config: Config = toml::from_str(content)
+            .map_err(|e| anyhow::anyhow!("Failed to parse config: {}", e))?;
         Ok(config)
     }
 }
 
-// Add toml dependency for parsing
-// Note: We're using a simple inline parser for now to avoid adding toml crate
-mod toml {
-    use super::Config;
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn from_str(_s: &str) -> Result<Config, String> {
-        // For now, just return defaults
-        // TODO: Implement proper TOML parsing
-        Ok(Config::default())
+    #[test]
+    fn toml_non_default_values_take_effect() {
+        let cfg = Config::parse(
+            r#"
+[daemon]
+max_entries = 42
+max_entry_size = 12345
+min_entry_size = 3
+max_age_days = 7
+
+[clipboard]
+ignore_mime_patterns = ["x-custom-secret-hint"]
+ignore_app_patterns = ["some-app"]
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(cfg.daemon.max_entries, 42);
+        assert_eq!(cfg.daemon.max_entry_size, 12345);
+        assert_eq!(cfg.daemon.min_entry_size, 3);
+        assert_eq!(cfg.daemon.max_age_days, 7);
+        assert_eq!(
+            cfg.clipboard.ignore_mime_patterns,
+            vec!["x-custom-secret-hint".to_string()]
+        );
+        assert_eq!(
+            cfg.clipboard.ignore_app_patterns,
+            vec!["some-app".to_string()]
+        );
+    }
+
+    #[test]
+    fn toml_defaults_still_apply_when_keys_missing() {
+        let cfg = Config::parse("[daemon]\nmax_entries = 5\n").unwrap();
+        assert_eq!(cfg.daemon.max_entries, 5);
+        assert_eq!(cfg.daemon.max_entry_size, default_max_entry_size());
+        // The password-manager hint exclusion must survive a config
+        // file that only sets other values.
+        assert!(cfg
+            .clipboard
+            .ignore_mime_patterns
+            .iter()
+            .any(|p| p == "x-kde-passwordManagerHint"));
+
+        let empty = Config::parse("").unwrap();
+        assert_eq!(empty.daemon.max_entries, default_max_entries());
+    }
+
+    #[test]
+    fn invalid_toml_is_rejected() {
+        assert!(Config::parse("this is = = not toml [[[").is_err());
     }
 }

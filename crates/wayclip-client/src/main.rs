@@ -14,7 +14,7 @@ const APP_ID: &str = "com.wayclip.Client";
 fn main() -> glib::ExitCode {
     // Initialize logging
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env().add_directive("wayclip=debug".parse().unwrap()))
+        .with_env_filter(EnvFilter::from_default_env().add_directive("wayclip=info".parse().unwrap()))
         .init();
 
     // Register custom types

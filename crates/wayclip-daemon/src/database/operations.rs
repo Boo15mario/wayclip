@@ -24,15 +24,57 @@ impl Database {
 
     /// Open the database at a specific path.
     pub fn open_at(path: PathBuf) -> Result<Self> {
+        // The history directory must be private (0700), including
+        // when it already exists with looser permissions.
+        if let Some(parent) = path.parent() {
+            wayclip_common::ensure_private_dir(parent)?;
+        }
+
         let conn = Connection::open(&path)?;
 
         // Enable foreign keys
         conn.execute_batch("PRAGMA foreign_keys = ON")?;
 
-        Ok(Self {
+        let db = Self {
             conn: Arc::new(Mutex::new(conn)),
             path,
-        })
+        };
+        db.tighten_file_permissions();
+        Ok(db)
+    }
+
+    /// Force the database file (and any SQLite -wal/-shm sidecars) to
+    /// mode 0600. Also called after migrate(), since opening/migrating
+    /// can create sidecar files.
+    pub fn tighten_file_permissions(&self) {
+        let _ = wayclip_common::set_private_file_permissions(&self.path);
+        for suffix in ["-wal", "-shm"] {
+            let mut sidecar = self.path.clone().into_os_string();
+            sidecar.push(suffix);
+            let _ = wayclip_common::set_private_file_permissions(&PathBuf::from(sidecar));
+        }
+    }
+
+    /// Delete non-pinned entries older than `max_age_days` days.
+    /// A value of 0 disables age-based pruning.
+    pub fn prune_older_than(&self, max_age_days: u32) -> Result<u64> {
+        if max_age_days == 0 {
+            return Ok(0);
+        }
+        let conn = self.conn.lock().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let cutoff = now - i64::from(max_age_days) * 86_400;
+        let rows = conn.execute(
+            "DELETE FROM entries WHERE pinned = 0 AND created_at < ?1",
+            params![cutoff],
+        )?;
+        if rows > 0 {
+            tracing::debug!("Pruned {} entries older than {} days", rows, max_age_days);
+        }
+        Ok(rows as u64)
     }
 
     /// Run database migrations.
@@ -291,5 +333,55 @@ fn row_to_entry(row: &rusqlite::Row) -> HistoryEntry {
         created_at: row.get(5).unwrap_or(0),
         pinned: row.get::<_, i32>(6).unwrap_or(0) != 0,
         thumbnail: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prune_removes_only_old_unpinned_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_at(dir.path().join("history.db")).unwrap();
+        db.migrate().unwrap();
+
+        let old_id = db
+            .insert_entry("hash-old", ContentType::Text, "text/plain", "old", b"old")
+            .unwrap();
+        let new_id = db
+            .insert_entry("hash-new", ContentType::Text, "text/plain", "new", b"new")
+            .unwrap();
+
+        // Backdate the old entry by 30 days.
+        {
+            let conn = db.conn.lock().unwrap();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            conn.execute(
+                "UPDATE entries SET created_at = ?1 WHERE id = ?2",
+                params![now - 30 * 86_400, old_id],
+            )
+            .unwrap();
+        }
+
+        assert_eq!(db.prune_older_than(7).unwrap(), 1);
+        assert_eq!(db.count_entries().unwrap(), 1);
+        assert!(db.get_content(new_id).unwrap().is_some());
+        // 0 days = disabled.
+        assert_eq!(db.prune_older_than(0).unwrap(), 0);
+    }
+
+    #[test]
+    fn database_file_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let db = Database::open_at(path.clone()).unwrap();
+        db.migrate().unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "database file mode was {:o}", mode);
     }
 }

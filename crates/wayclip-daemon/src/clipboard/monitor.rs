@@ -20,15 +20,49 @@ use wayland_protocols::ext::data_control::v1::client::{
     ext_data_control_offer_v1::{self, ExtDataControlOfferV1},
 };
 
+/// Returns true when any MIME type in the offer matches one of the
+/// configured ignore patterns. A pattern matches when it appears as
+/// a substring of an offered MIME type (case-insensitive). This is
+/// checked against the ENTIRE offer before any content is read, so
+/// an offer carrying e.g. `x-kde-passwordManagerHint` alongside
+/// `text/plain` is never captured.
+pub fn offer_is_ignored(offered_mime_types: &[String], ignore_patterns: &[String]) -> bool {
+    offered_mime_types.iter().any(|mime| {
+        let mime = mime.to_ascii_lowercase();
+        ignore_patterns
+            .iter()
+            .any(|pattern| !pattern.is_empty() && mime.contains(&pattern.to_ascii_lowercase()))
+    })
+}
+
+/// Read at most `max_entry_size + 1` bytes from `reader`. Returns
+/// `None` when the transfer exceeds `max_entry_size` (the extra byte
+/// is how oversize is detected); the rest of the stream is never
+/// read, so an unbounded sender cannot exhaust memory.
+pub fn read_bounded(reader: &mut impl Read, max_entry_size: u64) -> std::io::Result<Option<Vec<u8>>> {
+    let mut content = Vec::new();
+    reader
+        .take(max_entry_size.saturating_add(1))
+        .read_to_end(&mut content)?;
+    if content.len() as u64 > max_entry_size {
+        return Ok(None);
+    }
+    Ok(Some(content))
+}
+
 /// Monitor the clipboard for changes.
-pub fn monitor(tx: mpsc::Sender<ClipboardEvent>) -> Result<()> {
+pub fn monitor(
+    tx: mpsc::Sender<ClipboardEvent>,
+    ignore_mime_patterns: Vec<String>,
+    max_entry_size: u64,
+) -> Result<()> {
     let conn = Connection::connect_to_env()?;
     let display = conn.display();
 
     let mut event_queue: EventQueue<ClipboardState> = conn.new_event_queue();
     let qh = event_queue.handle();
 
-    let mut state = ClipboardState::new(tx);
+    let mut state = ClipboardState::new(tx, ignore_mime_patterns, max_entry_size);
 
     display.get_registry(&qh, ());
 
@@ -61,16 +95,24 @@ struct ClipboardState {
     seat: Option<WlSeat>,
     current_offer: Option<ExtDataControlOfferV1>,
     offered_mime_types: Vec<String>,
+    ignore_mime_patterns: Vec<String>,
+    max_entry_size: u64,
 }
 
 impl ClipboardState {
-    fn new(tx: mpsc::Sender<ClipboardEvent>) -> Self {
+    fn new(
+        tx: mpsc::Sender<ClipboardEvent>,
+        ignore_mime_patterns: Vec<String>,
+        max_entry_size: u64,
+    ) -> Self {
         Self {
             tx,
             data_control_manager: None,
             seat: None,
             current_offer: None,
             offered_mime_types: Vec::new(),
+            ignore_mime_patterns,
+            max_entry_size,
         }
     }
 
@@ -78,6 +120,18 @@ impl ClipboardState {
         let Some(offer) = self.current_offer.take() else {
             return;
         };
+
+        // Privacy filter: check the ENTIRE offer's MIME types BEFORE
+        // requesting or reading any content. An offer carrying a
+        // password-manager hint must never be captured.
+        if offer_is_ignored(&self.offered_mime_types, &self.ignore_mime_patterns) {
+            tracing::debug!(
+                "Ignoring offer: matches ignore_mime_patterns ({} types offered)",
+                self.offered_mime_types.len()
+            );
+            offer.destroy();
+            return;
+        }
 
         // Select best MIME type
         let mime_type = wayclip_common::select_best_mime_type(&self.offered_mime_types);
@@ -107,15 +161,28 @@ impl ClipboardState {
         // Read data in a separate thread to not block the wayland event loop
         let mime_type = mime_type.to_string();
         let tx = self.tx.clone();
+        let max_entry_size = self.max_entry_size;
 
         std::thread::spawn(move || {
             let mut file = std::fs::File::from(read_fd);
-            let mut content = Vec::new();
 
-            if let Err(e) = file.read_to_end(&mut content) {
-                tracing::error!("Failed to read clipboard data: {}", e);
-                return;
-            }
+            // Bounded read: never buffer more than the configured
+            // maximum entry size (plus one detection byte); oversized
+            // transfers are discarded without being stored.
+            let content = match read_bounded(&mut file, max_entry_size) {
+                Ok(Some(content)) => content,
+                Ok(None) => {
+                    tracing::debug!(
+                        "Ignoring clipboard transfer exceeding max entry size ({} bytes)",
+                        max_entry_size
+                    );
+                    return;
+                }
+                Err(e) => {
+                    tracing::error!("Failed to read clipboard data: {}", e);
+                    return;
+                }
+            };
 
             if content.is_empty() {
                 tracing::debug!("Clipboard content is empty, ignoring");
@@ -240,5 +307,44 @@ impl Dispatch<ExtDataControlOfferV1, ()> for ClipboardState {
         if let ext_data_control_offer_v1::Event::Offer { mime_type } = event {
             state.offered_mime_types.push(mime_type);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patterns() -> Vec<String> {
+        vec!["x-kde-passwordManagerHint".to_string()]
+    }
+
+    #[test]
+    fn offer_with_password_manager_hint_is_rejected() {
+        // The hint travels alongside a normal text type; the whole
+        // offer must be rejected before content is read.
+        let offered = vec![
+            "text/plain;charset=utf-8".to_string(),
+            "x-kde-passwordManagerHint".to_string(),
+        ];
+        assert!(offer_is_ignored(&offered, &patterns()));
+    }
+
+    #[test]
+    fn plain_text_offer_is_not_rejected() {
+        let offered = vec!["text/plain;charset=utf-8".to_string()];
+        assert!(!offer_is_ignored(&offered, &patterns()));
+    }
+
+    #[test]
+    fn read_bounded_discards_oversized_transfer() {
+        let data = vec![b'x'; 4096];
+        let mut cursor = std::io::Cursor::new(data);
+        assert_eq!(read_bounded(&mut cursor, 1024).unwrap(), None);
+
+        let mut cursor = std::io::Cursor::new(b"hello".to_vec());
+        assert_eq!(
+            read_bounded(&mut cursor, 1024).unwrap(),
+            Some(b"hello".to_vec())
+        );
     }
 }

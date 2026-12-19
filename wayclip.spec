@@ -1,6 +1,6 @@
 Name:           wayclip
 Version:        0.1.1
-Release:        1%{?dist}
+Release:        2%{?dist}
 Summary:        Clipboard history for Wayland via ext-data-control (daemon + GTK4 client)
 
 License:        MIT
@@ -69,6 +69,24 @@ install -p -m 0755 target/release/wayclip %{buildroot}%{_bindir}/wayclip
 %{_bindir}/wayclip
 
 %changelog
+* Fri Dec 18 2026 Alek Don Balaberda <alek@boo15mario.com> - 0.1.1-2
+- Security fixes from the Hermes review: use the real toml crate for
+  configuration (the previous inline stub ignored the config file),
+  honor ignore_mime_patterns against the whole clipboard offer before
+  reading content so password-manager hints (x-kde-passwordManagerHint)
+  are never captured, and enforce max_age_days retention pruning.
+- Create the history directory 0700 and the SQLite database 0600
+  (tightening pre-existing files at startup, restrictive umask so
+  -wal/-shm sidecars stay private).
+- Log metadata only (entry id, MIME type, byte size); clipboard
+  contents and previews no longer appear in daemon or client logs.
+- Bound clipboard transfers at the configured maximum entry size
+  during the read instead of after an unlimited read_to_end.
+- Bound IPC: 64 KiB maximum request frame, 32-connection cap and a
+  30-second read timeout on the daemon socket.
+- Add run-tests.sh (config parsing, capture filter, bounded read,
+  pruning and permission tests) executed during the package build.
+
 * Fri Dec 18 2026 Alek Don Balaberda <alek@boo15mario.com> - 0.1.1-1
 - Initial package of wayclip 0.1.1 (Boo15mario fork with the
   ext-data-control port) for the Access OS COPR: wayclip-daemon

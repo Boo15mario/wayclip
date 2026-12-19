@@ -193,10 +193,12 @@ impl WayclipWindow {
             return;
         };
 
+        // Metadata only — never log clipboard contents or previews.
         info!(
-            "Activating item: {} (id={})",
-            item.preview(),
-            item.id()
+            "Activating item: id={} mime_type={} ({} bytes)",
+            item.id(),
+            item.mime_type(),
+            item.byte_size()
         );
 
         // Copy to clipboard via daemon (synchronous, quick operation)
