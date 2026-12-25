@@ -183,8 +183,14 @@ impl Database {
         let offset = offset.unwrap_or(0) as i64;
 
         let (entries, total) = if let Some(search) = search {
-            // Use FTS search
-            let search_query = format!("{}*", search.replace('"', "\"\""));
+            // Use FTS search. Quote the user's text as an FTS5 phrase:
+            // interpolated raw, characters such as ':' and '-' are parsed
+            // as FTS5 query syntax (e.g. "word:" is a column filter), the
+            // MATCH then errors, and the error handling below silently
+            // turns that into an empty result. Inside a quoted phrase the
+            // text is tokenized exactly like the indexed preview, and the
+            // trailing * keeps the prefix match on the final token.
+            let search_query = format!("\"{}\"*", search.replace('"', "\"\""));
 
             let total: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM entries_fts WHERE entries_fts MATCH ?1",
@@ -383,5 +389,74 @@ mod tests {
         db.migrate().unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "database file mode was {:o}", mode);
+    }
+
+    #[test]
+    fn search_finds_full_punctuated_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_at(dir.path().join("history.db")).unwrap();
+        db.migrate().unwrap();
+
+        let sentence = "Meeting notes: deploy at 10:30, don't forget the release-checklist (v2.0)!";
+        db.insert_entry(
+            "hash-sentence",
+            ContentType::Text,
+            "text/plain",
+            sentence,
+            sentence.as_bytes(),
+        )
+        .unwrap();
+
+        // Searching the entry's full text, punctuation included, finds it.
+        let (entries, total) = db.get_history(None, None, Some(sentence)).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(entries.len(), 1);
+
+        // Punctuated fragments find it too.
+        for q in ["10:30", "release-checklist"] {
+            let (entries, total) = db.get_history(None, None, Some(q)).unwrap();
+            assert_eq!(total, 1, "query {:?}", q);
+            assert_eq!(entries.len(), 1, "query {:?}", q);
+        }
+
+        // Simple queries keep working, including last-token prefix match.
+        for q in ["Meeting", "Meet", "deploy at"] {
+            let (entries, total) = db.get_history(None, None, Some(q)).unwrap();
+            assert_eq!(total, 1, "query {:?}", q);
+            assert_eq!(entries.len(), 1, "query {:?}", q);
+        }
+    }
+
+    #[test]
+    fn search_finds_url_by_full_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_at(dir.path().join("history.db")).unwrap();
+        db.migrate().unwrap();
+
+        let url = "https://example.com/path?q=1";
+        db.insert_entry("hash-url", ContentType::Text, "text/plain", url, url.as_bytes())
+            .unwrap();
+
+        let (entries, total) = db.get_history(None, None, Some(url)).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(entries.len(), 1);
+
+        let (entries, total) = db.get_history(None, None, Some("example")).unwrap();
+        assert_eq!(total, 1);
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn search_with_no_searchable_tokens_returns_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_at(dir.path().join("history.db")).unwrap();
+        db.migrate().unwrap();
+
+        db.insert_entry("hash-x", ContentType::Text, "text/plain", "hello", b"hello")
+            .unwrap();
+
+        let (entries, total) = db.get_history(None, None, Some("!!!")).unwrap();
+        assert_eq!(total, 0);
+        assert!(entries.is_empty());
     }
 }
